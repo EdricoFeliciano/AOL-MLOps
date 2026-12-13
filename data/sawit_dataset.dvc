@@ -1,0 +1,6 @@
+outs:
+- md5: ad75960263c6e6eb23fae53acee6d4e6.dir
+  size: 138806987
+  nfiles: 1583
+  hash: md5
+  path: sawit_dataset
