@@ -36,7 +36,7 @@ jobs:
 
       - name: Run Tests
         run: |
-          pytest -v
+          PYTHONPATH=. pytest -v
 
   cd:
     name: CD - Train and Package
