@@ -7,6 +7,10 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+env:
+  MIN_TOP1_ACCURACY: "0.90"
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/aol-mlops-api
+
 jobs:
   ci:
     name: CI
@@ -25,16 +29,17 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
-          fi
-          pip install pytest flake8
+          pip install -r requirements.txt
+          pip install -r deployment/requirements-deploy.txt
+          pip install pytest flake8 httpx
 
       - name: Lint
         run: |
-          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics --exclude=.venv,venv,__pycache__,.git,.dvc,data,build,dist
+          # E9/F63/F7/F82: error fatal, F401/F841: import & variabel yang tidak dipakai
+          flake8 . --count --select=E9,F63,F7,F82,F401,F841 --show-source --statistics \
+            --exclude=.venv,venv,__pycache__,.git,.dvc,data,build,dist
 
-      - name: Test
+      - name: Test (data, model, API)
         run: |
           PYTHONPATH=. pytest -v
 
@@ -43,43 +48,54 @@ jobs:
     needs: ci
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: "pip"
-
-      - name: Install Dependencies
+      - name: Check Artifacts & Quality Gate
         run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then
-            pip install -r requirements.txt
+          if [ ! -f models/best.pt ]; then
+            echo "::error::models/best.pt tidak ada di repo"
+            exit 1
           fi
+          if [ ! -f metrics.json ]; then
+            echo "::error::metrics.json tidak ada di repo"
+            exit 1
+          fi
+          python - <<'EOF'
+          import json, os, sys
+          top1 = float(json.load(open("metrics.json"))["top1_accuracy"])
+          threshold = float(os.environ["MIN_TOP1_ACCURACY"])
+          print(f"top1_accuracy = {top1:.4f} (ambang {threshold})")
+          if top1 < threshold:
+              print("::error::Akurasi model di bawah ambang, deployment dibatalkan")
+              sys.exit(1)
+          EOF
 
-      - name: Train Model
-        env:
-          WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
+      - name: Build Docker Image
         run: |
-          if [ -n "$WANDB_API_KEY" ] && [ -f src/train.py ] && [ -d data/sawit_dataset ]; then
-            python src/train.py
-          else
-            echo "Lewati training di CI/CD (WANDB_API_KEY atau data/sawit_dataset belum tersedia di runner)"
-          fi
+          docker build -f deployment/Dockerfile \
+            -t "$IMAGE_NAME:${{ github.sha }}" \
+            -t "$IMAGE_NAME:latest" .
 
-      - name: Check Artifacts
+      - name: Smoke Test Container
         run: |
-          if [ -f models/best.pt ]; then
-            echo "models/best.pt ditemukan"
-          else
-            echo "models/best.pt belum ada di repo"
-          fi
-          if [ -f metrics.json ]; then
-            echo "metrics.json ditemukan"
-          else
-            echo "metrics.json belum ada di repo"
-          fi
+          docker run -d --name sawit-api -p 8000:8000 "$IMAGE_NAME:latest"
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/ > /dev/null; then break; fi
+            sleep 2
+          done
+          curl -sf http://localhost:8000/ || (docker logs sawit-api && exit 1)
+          python3 -c "from PIL import Image; Image.new('RGB', (224, 224), (40, 140, 40)).save('leaf.jpg')"
+          curl -sf -X POST -F "file=@leaf.jpg;type=image/jpeg" http://localhost:8000/predict
+          docker stop sawit-api
+
+      - name: Push Image to GitHub Container Registry
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE_NAME:${{ github.sha }}"
+          docker push "$IMAGE_NAME:latest"
