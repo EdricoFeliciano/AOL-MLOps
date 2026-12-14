@@ -3,3 +3,5 @@ wandb
 pillow
 split-folders
 dvc
+pytest
+flake8
